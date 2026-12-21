@@ -16,7 +16,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Trusted publishing needs Node >= 22.14 and npm >= 11.5.1.
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Sync version from tag
@@ -38,6 +39,8 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # No token: npm authenticates through OIDC (id-token: write above) as the
+      # trusted publisher configured on npmjs.com for this repository and this
+      # workflow file name. Renaming this file breaks publishing.
+      # --ignore-scripts: prepublishOnly would repeat the build and tests above.
+      - run: npm publish --access public --ignore-scripts
