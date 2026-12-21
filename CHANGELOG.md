@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-21
+
 ### Fixed
 
 - Checkpoints retain the item and cached file contents captured at creation, even when live records are replaced, edited, or deleted. Restoring preserves item metadata, privacy and channel, and file size. Export format 0.6.0 includes the captured contents (`checkpointPayloads`); 0.5.0 imports remain supported. Existing checkpoints are backfilled from surviving linked records on upgrade; information already lost or overwritten before upgrade cannot be recovered. Captured contents are kept until the last checkpoint that uses them is deleted; equal contents are stored and exported once, however many checkpoints hold them. Thanks to @electraport for finding and fixing this (#43).
@@ -565,7 +567,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security**: Security updates
 - **Technical**: Internal improvements
 
-[Unreleased]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.12.2...HEAD
+[Unreleased]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.14.1...v0.15.0
+[0.14.1]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.14.0...v0.14.1
+[0.14.0]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.12.2...v0.13.0
 [0.12.2]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/mkreyman/mcp-memory-keeper/compare/v0.11.0...v0.12.0
