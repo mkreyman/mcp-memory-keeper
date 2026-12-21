@@ -362,4 +362,154 @@ describe('E2E: checkpoint export/import round trip (issue #37)', () => {
       fs.rmSync(mergeFile, { force: true });
     }
   });
+
+  it('exports unchanged contents once and restores the captured updated_at', async () => {
+    const source = await startServer();
+    const importer = await startServer();
+    try {
+      const content = 'x'.repeat(10000);
+      await source.call('context_session_start', { name: 'many-checkpoints' });
+      await source.call('context_save', { key: 'k', value: 'v' });
+      await source.call('context_cache_file', { filePath: '/tmp/big.ts', content });
+      for (const name of ['m1', 'm2', 'm3']) {
+        // Caching the same content again replaces the row.
+        await source.call('context_cache_file', { filePath: '/tmp/big.ts', content });
+        await source.call('context_checkpoint', { name, includeGitStatus: false });
+      }
+      const exported = JSON.parse(await source.call('context_export', { format: 'inline' }));
+      expect(exported.checkpointFiles).toHaveLength(3);
+      expect(exported.checkpointPayloads).toHaveLength(2);
+
+      for (const link of exported.checkpointItems) {
+        const snapshot = JSON.parse(link.snapshot);
+        link.snapshot = JSON.stringify({ ...snapshot, updated_at: '2020-01-01 00:00:00' });
+      }
+      fs.mkdirSync(importer.exportsDir, { recursive: true });
+      fs.writeFileSync(path.join(importer.exportsDir, 'many.json'), JSON.stringify(exported));
+      expect(await importer.call('context_import', { filePath: 'many.json' })).toMatch(
+        /Checkpoints:\s*3, links restored:\s*6$/m
+      );
+      expect(await importer.call('context_restore_checkpoint', { name: 'm2' })).toMatch(
+        /Files:\s*1\b/
+      );
+      const restored = JSON.parse(await importer.call('context_export', { format: 'inline' }));
+      expect(restored.contextItems).toEqual([
+        expect.objectContaining({ key: 'k', updated_at: '2020-01-01 00:00:00' }),
+      ]);
+      expect(restored.fileCache).toEqual([expect.objectContaining({ content })]);
+    } finally {
+      await source.close();
+      await importer.close();
+    }
+  }, 30000);
+
+  it.each([
+    ['0.5.0', false],
+    ['0.6.0', true],
+  ])(
+    'keeps a %s checkpoint restorable when the file repeats a key or path',
+    async (version, withPayloads) => {
+      const name = `duplicate-${version}`;
+      const file = path.join(server.exportsDir, `${name}.json`);
+      const item = (value: string) => ({ key: 'dup', value, is_private: 0 });
+      const cached = (content: string) => ({ file_path: '/dup', content });
+      const ref = (snapshot: object, id: number) =>
+        withPayloads ? { snapshot: JSON.stringify(snapshot), payload_id: id } : {};
+      const itemRef = (id: number) => ref({ key: 'dup', is_private: 0 }, id);
+      const fileRef = (id: number) => ref({ file_path: '/dup' }, id);
+      fs.mkdirSync(server.exportsDir, { recursive: true });
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          version,
+          session: { name },
+          contextItems: [
+            { id: 'i1', ...item('a') },
+            { id: 'i2', ...item('b') },
+          ],
+          fileCache: [
+            { id: 'f1', ...cached('a') },
+            { id: 'f2', ...cached('b') },
+          ],
+          checkpoints: [{ id: 'c', name }],
+          checkpointItems: [
+            { checkpoint_id: 'c', context_item_id: 'i1', ...itemRef(1) },
+            { checkpoint_id: 'c', context_item_id: 'i2', ...itemRef(2) },
+          ],
+          checkpointFiles: [
+            { checkpoint_id: 'c', file_cache_id: 'f1', ...fileRef(3) },
+            { checkpoint_id: 'c', file_cache_id: 'f2', ...fileRef(4) },
+          ],
+          ...(withPayloads && {
+            checkpointPayloads: ['a', 'b', 'a', 'b'].map((content, index) => ({
+              id: index + 1,
+              content,
+            })),
+          }),
+        })
+      );
+      try {
+        expect(await server.call('context_import', { filePath: `${name}.json` })).toMatch(
+          /links restored:\s*2 \(dropped 2 duplicate\)/
+        );
+        const restored = await server.call('context_restore_checkpoint', { name });
+        expect(restored).toMatch(/Context items:\s*1\b/);
+        expect(restored).toMatch(/Files:\s*1\b/);
+        // Timestamps absent from the file fall back to now, not NULL.
+        const data = JSON.parse(await server.call('context_export', { format: 'inline' }));
+        expect(data.contextItems).toEqual([
+          expect.objectContaining({
+            created_at: expect.any(String),
+            updated_at: expect.any(String),
+          }),
+        ]);
+      } finally {
+        fs.rmSync(file, { force: true });
+      }
+    }
+  );
+
+  it('keeps captured contents apart from newer live rows on import, and drops broken payloads', async () => {
+    const file = path.join(server.exportsDir, 'captured.json');
+    const snapshot = JSON.stringify({ key: 'k', is_private: 0 });
+    fs.mkdirSync(server.exportsDir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: '0.6.0',
+        session: { name: 'captured' },
+        contextItems: [{ id: 'i', key: 'k', value: 'newer live value' }],
+        fileCache: [],
+        checkpoints: [{ id: 'c', name: 'captured-cp' }],
+        checkpointItems: [
+          { checkpoint_id: 'c', context_item_id: 'i', snapshot, payload_id: 1 },
+          { checkpoint_id: 'c', context_item_id: 'x', snapshot, payload_id: 99 },
+        ],
+        checkpointFiles: [
+          {
+            checkpoint_id: 'c',
+            file_cache_id: 'f',
+            snapshot: JSON.stringify({ file_path: '/empty' }),
+            payload_id: null,
+          },
+        ],
+        checkpointPayloads: [{ id: 1, content: 'captured value' }],
+      })
+    );
+    try {
+      expect(await server.call('context_import', { filePath: 'captured.json' })).toMatch(
+        /links restored:\s*2 \(dropped 1 dangling\)/
+      );
+      expect(await server.call('context_restore_checkpoint', { name: 'captured-cp' })).toMatch(
+        /Files:\s*1\b/
+      );
+      const data = JSON.parse(await server.call('context_export', { format: 'inline' }));
+      expect(data.contextItems).toEqual([expect.objectContaining({ value: 'captured value' })]);
+      expect(data.fileCache).toEqual([
+        expect.objectContaining({ file_path: '/empty', content: null }),
+      ]);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  });
 });
