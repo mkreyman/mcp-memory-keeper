@@ -16,6 +16,7 @@ describe('checkpoint snapshot migration', () => {
         DROP TRIGGER capture_checkpoint_file_snapshots;
         DROP TABLE checkpoint_item_snapshots;
         DROP TABLE checkpoint_file_snapshots;
+        DROP TABLE checkpoint_payloads;
         INSERT INTO sessions (id, name) VALUES ('s', 'legacy');
         INSERT INTO context_items (id, session_id, key, value) VALUES ('i', 's', 'key', 'before');
         INSERT INTO file_cache (id, session_id, file_path, content) VALUES ('f', 's', '/file', 'old');
@@ -23,6 +24,12 @@ describe('checkpoint snapshot migration', () => {
         INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('ci', 'c', 'i');
         INSERT INTO checkpoint_files (id, checkpoint_id, file_cache_id) VALUES ('cf', 'c', 'f');
       `);
+      // A link whose checkpoint was deleted by a client without foreign keys must
+      // not stop the upgrade.
+      db.pragma('foreign_keys = OFF');
+      db.exec(
+        "INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('orphan', 'gone', 'i')"
+      );
       manager.close();
 
       manager = new DatabaseManager({ filename });
@@ -38,23 +45,54 @@ describe('checkpoint snapshot migration', () => {
       expect(
         db
           .prepare(
-            "SELECT json_extract(snapshot, '$.value') AS value FROM checkpoint_item_snapshots"
+            "SELECT json_extract(p.snapshot, '$.value') AS value FROM checkpoint_item_snapshots s JOIN checkpoint_payloads p ON p.id = s.payload_id"
           )
           .all()
       ).toEqual([{ value: 'before' }]);
       expect(
         db
           .prepare(
-            "SELECT json_extract(snapshot, '$.content') AS content FROM checkpoint_file_snapshots"
+            "SELECT json_extract(p.snapshot, '$.content') AS content FROM checkpoint_file_snapshots s JOIN checkpoint_payloads p ON p.id = s.payload_id"
           )
           .all()
       ).toEqual([{ content: 'old' }]);
       db.prepare("DELETE FROM checkpoints WHERE id = 'c'").run();
       expect(db.prepare('SELECT * FROM checkpoint_item_snapshots').all()).toEqual([]);
       expect(db.prepare('SELECT * FROM checkpoint_file_snapshots').all()).toEqual([]);
+      expect(db.prepare('SELECT * FROM checkpoint_payloads').all()).toEqual([]);
     } finally {
       if (manager.getDatabase().open) manager.close();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stores an unchanged record once and frees it with its last checkpoint', () => {
+    const manager = new DatabaseManager({ filename: ':memory:' });
+    try {
+      const db = manager.getDatabase();
+      const values = () =>
+        db
+          .prepare("SELECT json_extract(snapshot, '$.value') FROM checkpoint_payloads ORDER BY id")
+          .pluck()
+          .all();
+      db.exec(`
+        INSERT INTO sessions (id, name) VALUES ('s', 'shared');
+        INSERT INTO context_items (id, session_id, key, value) VALUES ('i', 's', 'key', 'one');
+        INSERT INTO checkpoints (id, session_id, name) VALUES ('c1', 's', '1'), ('c2', 's', '2'), ('c3', 's', '3');
+        INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('l1', 'c1', 'i');
+        INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('l2', 'c2', 'i');
+        UPDATE context_items SET value = 'two' WHERE id = 'i';
+        INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('l3', 'c3', 'i');
+      `);
+      expect(values()).toEqual(['one', 'two']);
+      db.exec("DELETE FROM checkpoints WHERE id = 'c1'");
+      expect(values()).toEqual(['one', 'two']);
+      db.exec("DELETE FROM checkpoints WHERE id = 'c2'");
+      expect(values()).toEqual(['two']);
+      db.exec("DELETE FROM sessions WHERE id = 's'");
+      expect(values()).toEqual([]);
+    } finally {
+      manager.close();
     }
   });
 });

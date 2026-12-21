@@ -11,6 +11,11 @@ npm run build
 echo "🔍 Type checking..."
 npm run type-check
 
+# In a linked worktree git exports GIT_DIR and GIT_INDEX_FILE to hooks. The test
+# fixtures run git in temporary directories, and with those variables set they
+# commit to this repository and rewrite its config instead.
+unset $(git rev-parse --local-env-vars)
+
 # Run tests to ensure nothing is broken
 echo "🧪 Running tests..."
 npm test

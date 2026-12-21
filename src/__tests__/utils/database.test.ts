@@ -96,6 +96,38 @@ describe('DatabaseManager', () => {
   });
 
   describe('Cleanup operations', () => {
+    it('should delete a session that has items, also with the older delete trigger', () => {
+      const filename = path.join(os.tmpdir(), `test-session-delete-${Date.now()}.db`);
+      let manager = new DatabaseManager({ filename });
+      try {
+        manager.getDatabase().exec(`
+          DROP TRIGGER track_context_delete;
+          CREATE TRIGGER track_context_delete AFTER DELETE ON context_items
+          BEGIN
+            INSERT INTO context_changes (session_id, item_id, key, operation)
+            VALUES (OLD.session_id, OLD.id, OLD.key, 'DELETE');
+          END;
+          INSERT INTO sessions (id, name) VALUES ('s', 'old');
+          INSERT INTO context_items (id, session_id, key, value) VALUES
+            ('i1', 's', 'a', '1'), ('i2', 's', 'b', '2');
+        `);
+        manager.close();
+        manager = new DatabaseManager({ filename });
+        const db = manager.getDatabase();
+        db.exec("DELETE FROM context_items WHERE id = 'i1'");
+        expect(
+          db.prepare("SELECT key FROM context_changes WHERE operation = 'DELETE'").pluck().all()
+        ).toEqual(['a']);
+        db.exec("DELETE FROM sessions WHERE id = 's'");
+        expect(db.prepare('SELECT * FROM context_items').all()).toEqual([]);
+      } finally {
+        manager.close();
+        for (const suffix of ['', '-wal', '-shm']) {
+          fs.rmSync(filename + suffix, { force: true });
+        }
+      }
+    });
+
     it('should cleanup old sessions', () => {
       const db = dbManager.getDatabase();
 

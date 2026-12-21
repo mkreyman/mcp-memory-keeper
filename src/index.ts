@@ -147,7 +147,7 @@ interface ImportedCheckpointLink {
   checkpoint_id?: unknown;
   context_item_id?: unknown;
   file_cache_id?: unknown;
-  snapshot?: unknown;
+  payload_id?: unknown;
 }
 
 interface CheckpointRestoreResult {
@@ -211,10 +211,12 @@ function parseCheckpointSnapshot(
  * from a 0.5.0+ import payload. MUST be called inside the import transaction so
  * its inserts are atomic with the rest of the import.
  *
- * Each checkpoint gets a fresh id. Version 0.6 snapshots carry their own
- * contents, independent of live rows; version 0.5 links are remapped to the
+ * Each checkpoint gets a fresh id. Version 0.6 links reference a captured
+ * payload, independent of live rows; version 0.5 links are remapped to the
  * imported live rows (the only available historical state). Malformed records
- * and dangling legacy links are counted and skipped.
+ * and dangling links are counted and skipped, and so is a second record with the
+ * same key / file path in one checkpoint: restoring both would violate the
+ * session's UNIQUE constraint and make the checkpoint unrestorable.
  */
 function restoreImportedCheckpoints(
   db: Database.Database,
@@ -222,6 +224,7 @@ function restoreImportedCheckpoints(
   checkpointEntries: unknown[],
   checkpointItemEntries: unknown[],
   checkpointFileEntries: unknown[],
+  checkpointPayloadEntries: unknown[],
   itemIdMap: Map<string, string>,
   fileIdMap: Map<string, string>
 ): CheckpointRestoreResult {
@@ -261,91 +264,152 @@ function restoreImportedCheckpoints(
     checkpointCount++;
   }
 
-  const cpiStmt = db.prepare(
-    'INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES (?, ?, ?)'
-  );
-  const itemSnapshotStmt = db.prepare(
-    'INSERT INTO checkpoint_item_snapshots (id, checkpoint_id, context_item_id, snapshot) VALUES (?, ?, ?, ?)'
-  );
-  for (const entry of checkpointItemEntries) {
-    const link = entry as ImportedCheckpointLink;
-    if (
-      typeof link !== 'object' ||
-      link === null ||
-      typeof link.checkpoint_id !== 'string' ||
-      typeof link.context_item_id !== 'string'
-    ) {
-      droppedCheckpointLinks++;
-      continue;
+  const exportedPayloads = new Map<unknown, unknown>();
+  for (const entry of checkpointPayloadEntries) {
+    if (typeof entry === 'object' && entry !== null) {
+      const payload = entry as { id?: unknown; snapshot?: unknown };
+      exportedPayloads.set(payload.id, payload.snapshot);
     }
-    const newCpId = checkpointIdMap.get(link.checkpoint_id);
-    const newItemId = itemIdMap.get(link.context_item_id);
-    if (newCpId && link.snapshot !== undefined) {
-      const snapshot = parseCheckpointSnapshot(link.snapshot, 'item');
-      if (snapshot) {
-        itemSnapshotStmt.run(
-          uuidv4(),
-          newCpId,
-          newItemId ?? link.context_item_id,
-          JSON.stringify(snapshot)
-        );
-        checkpointLinkCount++;
-      } else {
-        droppedCheckpointLinks++;
-      }
-      continue;
-    }
-    if (!newCpId || !newItemId) {
-      droppedCheckpointLinks++;
-      continue;
-    }
-    cpiStmt.run(uuidv4(), newCpId, newItemId);
-    checkpointLinkCount++;
   }
+  const payloadStmt = db.prepare(
+    'INSERT INTO checkpoint_payloads (source_id, snapshot) VALUES (?, ?)'
+  );
 
-  const cpfStmt = db.prepare(
-    'INSERT INTO checkpoint_files (id, checkpoint_id, file_cache_id) VALUES (?, ?, ?)'
-  );
-  const fileSnapshotStmt = db.prepare(
-    'INSERT INTO checkpoint_file_snapshots (id, checkpoint_id, file_cache_id, snapshot) VALUES (?, ?, ?, ?)'
-  );
-  for (const entry of checkpointFileEntries) {
-    const link = entry as ImportedCheckpointLink;
-    if (
-      typeof link !== 'object' ||
-      link === null ||
-      typeof link.checkpoint_id !== 'string' ||
-      typeof link.file_cache_id !== 'string'
-    ) {
-      droppedCheckpointLinks++;
-      continue;
-    }
-    const newCpId = checkpointIdMap.get(link.checkpoint_id);
-    const newFileId = fileIdMap.get(link.file_cache_id);
-    if (newCpId && link.snapshot !== undefined) {
-      const snapshot = parseCheckpointSnapshot(link.snapshot, 'file');
-      if (snapshot) {
-        fileSnapshotStmt.run(
-          uuidv4(),
-          newCpId,
-          newFileId ?? link.file_cache_id,
-          JSON.stringify(snapshot)
-        );
-        checkpointLinkCount++;
-      } else {
-        droppedCheckpointLinks++;
+  const restoreLinks = (
+    entries: unknown[],
+    kind: 'item' | 'file',
+    liveIdMap: Map<string, string>
+  ): void => {
+    // All identifiers are internal constants, never import data.
+    const { links, snapshots, source, idField, nameField } =
+      kind === 'item'
+        ? ({
+            links: 'checkpoint_items',
+            snapshots: 'checkpoint_item_snapshots',
+            source: 'context_items',
+            idField: 'context_item_id',
+            nameField: 'key',
+          } as const)
+        : ({
+            links: 'checkpoint_files',
+            snapshots: 'checkpoint_file_snapshots',
+            source: 'file_cache',
+            idField: 'file_cache_id',
+            nameField: 'file_path',
+          } as const);
+    // The capture trigger snapshots the live row behind each link.
+    const linkStmt = db.prepare(
+      `INSERT INTO ${links} (id, checkpoint_id, ${idField}) VALUES (?, ?, ?)`
+    );
+    const snapshotStmt = db.prepare(
+      `INSERT INTO ${snapshots} (id, checkpoint_id, ${idField}, payload_id) VALUES (?, ?, ?, ?)`
+    );
+    const liveNameStmt = db.prepare(`SELECT ${nameField} FROM ${source} WHERE id = ?`).pluck();
+
+    // Each payload is validated and stored once, however many links use it.
+    const payloads = new Map<
+      unknown,
+      { name: string; json: string; rowId?: number | bigint } | null
+    >();
+    const loadPayload = (exportedId: unknown) => {
+      let payload = payloads.get(exportedId);
+      if (payload === undefined) {
+        const parsed = parseCheckpointSnapshot(exportedPayloads.get(exportedId), kind);
+        payload = parsed && { name: parsed[nameField] as string, json: JSON.stringify(parsed) };
+        payloads.set(exportedId, payload);
       }
-      continue;
+      return payload;
+    };
+
+    const restoredNames = new Map<string, Set<string>>();
+    for (const entry of entries) {
+      const link = entry as ImportedCheckpointLink | null;
+      const oldId = typeof link === 'object' && link !== null ? link[idField] : undefined;
+      const newCpId =
+        typeof link?.checkpoint_id === 'string'
+          ? checkpointIdMap.get(link.checkpoint_id)
+          : undefined;
+      if (!link || typeof oldId !== 'string' || !newCpId) {
+        droppedCheckpointLinks++;
+        continue;
+      }
+      const liveId = liveIdMap.get(oldId);
+      const payload = link.payload_id === undefined ? undefined : loadPayload(link.payload_id);
+      const name =
+        payload === undefined
+          ? (liveNameStmt.get(liveId ?? null) as string | undefined)
+          : payload?.name;
+      const names = restoredNames.get(newCpId) ?? new Set<string>();
+      restoredNames.set(newCpId, names);
+      if (name === undefined || names.has(name)) {
+        droppedCheckpointLinks++;
+        continue;
+      }
+      names.add(name);
+      if (payload) {
+        payload.rowId ??= payloadStmt.run(liveId ?? oldId, payload.json).lastInsertRowid;
+        snapshotStmt.run(uuidv4(), newCpId, liveId ?? oldId, payload.rowId);
+      } else {
+        linkStmt.run(uuidv4(), newCpId, liveId);
+      }
+      checkpointLinkCount++;
     }
-    if (!newCpId || !newFileId) {
-      droppedCheckpointLinks++;
-      continue;
-    }
-    cpfStmt.run(uuidv4(), newCpId, newFileId);
-    checkpointLinkCount++;
-  }
+  };
+  restoreLinks(checkpointItemEntries, 'item', itemIdMap);
+  restoreLinks(checkpointFileEntries, 'file', fileIdMap);
 
   return { checkpointCount, skippedCheckpoints, checkpointLinkCount, droppedCheckpointLinks };
+}
+
+/**
+ * Create a checkpoint of a session's current items (and cached files). Atomic:
+ * a partial checkpoint would later restore as if it were complete.
+ */
+function createCheckpoint(
+  db: Database.Database,
+  checkpoint: {
+    id: string;
+    sessionId: string;
+    name: string;
+    description: string;
+    gitStatus: string | null;
+    gitBranch: string | null;
+    includeFiles: boolean;
+  }
+): { itemCount: number; fileCount: number } {
+  const { id, sessionId, name, description, gitStatus, gitBranch, includeFiles } = checkpoint;
+  return db.transaction(() => {
+    db.prepare(
+      `
+      INSERT INTO checkpoints (id, session_id, name, description, git_status, git_branch)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `
+    ).run(id, sessionId, name, description, gitStatus, gitBranch);
+
+    const items = db
+      .prepare('SELECT id FROM context_items WHERE session_id = ?')
+      .all(sessionId) as { id: string }[];
+    const itemStmt = db.prepare(
+      'INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES (?, ?, ?)'
+    );
+    for (const item of items) {
+      itemStmt.run(uuidv4(), id, item.id);
+    }
+
+    const files = includeFiles
+      ? (db.prepare('SELECT id FROM file_cache WHERE session_id = ?').all(sessionId) as {
+          id: string;
+        }[])
+      : [];
+    const fileStmt = db.prepare(
+      'INSERT INTO checkpoint_files (id, checkpoint_id, file_cache_id) VALUES (?, ?, ?)'
+    );
+    for (const file of files) {
+      fileStmt.run(uuidv4(), id, file.id);
+    }
+
+    return { itemCount: items.length, fileCount: files.length };
+  })();
 }
 
 // Warn users whose legacy DB is sitting in CWD
@@ -1341,45 +1405,18 @@ ${recentList || '  None'}`,
         gitBranch = gitInfo.branch;
       }
 
-      let fileCount = 0;
-      let contextCount = 0;
-      db.transaction(() => {
-        // Create checkpoint
-        db.prepare(
-          `
-          INSERT INTO checkpoints (id, session_id, name, description, git_status, git_branch)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `
-        ).run(checkpointId, sessionId, name, description || '', gitStatus, gitBranch);
-
-        // Save context items
-        const contextItems = db
-          .prepare('SELECT id FROM context_items WHERE session_id = ?')
-          .all(sessionId);
-        const itemStmt = db.prepare(
-          'INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES (?, ?, ?)'
-        );
-        for (const item of contextItems) {
-          itemStmt.run(uuidv4(), checkpointId, (item as any).id);
-        }
-
-        // Save file cache if requested
-        if (includeFiles) {
-          const files = db.prepare('SELECT id FROM file_cache WHERE session_id = ?').all(sessionId);
-          const fileStmt = db.prepare(
-            'INSERT INTO checkpoint_files (id, checkpoint_id, file_cache_id) VALUES (?, ?, ?)'
-          );
-          for (const file of files) {
-            fileStmt.run(uuidv4(), checkpointId, (file as any).id);
-            fileCount++;
-          }
-        }
-
-        contextCount = contextItems.length;
-      })();
+      const { itemCount, fileCount } = createCheckpoint(db, {
+        id: checkpointId,
+        sessionId,
+        name,
+        description: description || '',
+        gitStatus,
+        gitBranch,
+        includeFiles,
+      });
       let statusText = `Created checkpoint: ${name}
 ID: ${checkpointId.substring(0, 8)}
-Context items: ${contextCount}
+Context items: ${itemCount}
 Cached files: ${fileCount}
 Git branch: ${gitBranch || 'none'}
 Git status: ${gitStatus ? 'captured' : 'not captured'}`;
@@ -1453,17 +1490,22 @@ To enable git tracking, use context_set_project_dir with your project path.`;
         const contextItems = db
           .prepare(
             `
-          SELECT snapshot FROM checkpoint_item_snapshots WHERE checkpoint_id = ?
+          SELECT p.snapshot FROM checkpoint_item_snapshots s
+          JOIN checkpoint_payloads p ON p.id = s.payload_id
+          WHERE s.checkpoint_id = ?
+          ORDER BY s.rowid
         `
           )
           .all(cp.id) as { snapshot: string }[];
 
+        // sequence_number is set explicitly: with its default of 0, a trigger
+        // assigns it through an UPDATE, which also resets updated_at to now.
         const itemStmt = db.prepare(`
-          INSERT INTO context_items (id, session_id, key, value, category, priority, size, metadata, is_private, channel, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO context_items (id, session_id, key, value, category, priority, size, metadata, is_private, channel, created_at, updated_at, sequence_number)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
-        for (const item of contextItems) {
+        for (const [index, item] of contextItems.entries()) {
           const itemData = JSON.parse(item.snapshot);
           itemStmt.run(
             uuidv4(),
@@ -1477,17 +1519,20 @@ To enable git tracking, use context_set_project_dir with your project path.`;
             itemData.is_private ?? 0,
             itemData.channel ?? 'general',
             itemData.created_at,
-            itemData.updated_at
+            itemData.updated_at,
+            index + 1
           );
         }
 
         // Restore file cache if requested
-
         if (restoreFiles) {
           const files = db
             .prepare(
               `
-            SELECT snapshot FROM checkpoint_file_snapshots WHERE checkpoint_id = ?
+            SELECT p.snapshot FROM checkpoint_file_snapshots s
+            JOIN checkpoint_payloads p ON p.id = s.payload_id
+            WHERE s.checkpoint_id = ?
+            ORDER BY s.rowid
           `
             )
             .all(cp.id) as { snapshot: string }[];
@@ -1632,30 +1677,15 @@ To enable git tracking, use context_set_project_dir with your project path.`;
 
       const gitInfo = await getGitStatus();
 
-      db.prepare(
-        `
-        INSERT INTO checkpoints (id, session_id, name, description, git_status, git_branch)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `
-      ).run(
-        checkpointId,
+      createCheckpoint(db, {
+        id: checkpointId,
         sessionId,
-        checkpointName,
-        'Automatic checkpoint before compaction',
-        gitInfo.status,
-        gitInfo.branch
-      );
-
-      // Save all context items to checkpoint
-      const allItems = db
-        .prepare('SELECT id FROM context_items WHERE session_id = ?')
-        .all(sessionId);
-      const itemStmt = db.prepare(
-        'INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES (?, ?, ?)'
-      );
-      for (const item of allItems) {
-        itemStmt.run(uuidv4(), checkpointId, (item as any).id);
-      }
+        name: checkpointName,
+        description: 'Automatic checkpoint before compaction',
+        gitStatus: gitInfo.status,
+        gitBranch: gitInfo.branch,
+        includeFiles: false,
+      });
 
       // Generate summary for next session
       const summary = createSummary([...highPriorityItems, ...recentTasks, ...decisions], {
@@ -1768,30 +1798,15 @@ mcp_context_restore_checkpoint({ name: "${checkpointName}" })`,
         const checkpointName = `git-commit-${timestamp}`;
         const gitInfo = await getGitStatus();
 
-        db.prepare(
-          `
-          INSERT INTO checkpoints (id, session_id, name, description, git_status, git_branch)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `
-        ).run(
-          checkpointId,
+        createCheckpoint(db, {
+          id: checkpointId,
           sessionId,
-          checkpointName,
-          `Git commit: ${message || 'No message'}`,
-          gitInfo.status,
-          gitInfo.branch
-        );
-
-        // Link current context to checkpoint
-        const items = db
-          .prepare('SELECT id FROM context_items WHERE session_id = ?')
-          .all(sessionId);
-        const itemStmt = db.prepare(
-          'INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES (?, ?, ?)'
-        );
-        for (const item of items) {
-          itemStmt.run(uuidv4(), checkpointId, (item as any).id);
-        }
+          name: checkpointName,
+          description: `Git commit: ${message || 'No message'}`,
+          gitStatus: gitInfo.status,
+          gitBranch: gitInfo.branch,
+          includeFiles: false,
+        });
       }
 
       // Execute git commit
@@ -1973,6 +1988,19 @@ Checkpoint: ${autoSave ? `git-commit-${new Date().toISOString()}` : 'None'}`,
         )
         .all(targetSessionId);
 
+      // The captured contents those links reference, each exported once.
+      const checkpointPayloads = db
+        .prepare(
+          `SELECT id, snapshot FROM checkpoint_payloads WHERE id IN (
+             SELECT s.payload_id FROM checkpoint_item_snapshots s
+             JOIN checkpoints cp ON s.checkpoint_id = cp.id WHERE cp.session_id = ?
+             UNION
+             SELECT s.payload_id FROM checkpoint_file_snapshots s
+             JOIN checkpoints cp ON s.checkpoint_id = cp.id WHERE cp.session_id = ?
+           )`
+        )
+        .all(targetSessionId, targetSessionId);
+
       // Check if session is empty
       const isEmpty =
         contextItems.length === 0 && fileCache.length === 0 && checkpoints.length === 0;
@@ -2000,6 +2028,7 @@ Checkpoint: ${autoSave ? `git-commit-${new Date().toISOString()}` : 'None'}`,
         checkpoints,
         checkpointItems,
         checkpointFiles,
+        checkpointPayloads,
         metadata: {
           itemCount: contextItems.length,
           fileCount: fileCache.length,
@@ -2010,6 +2039,7 @@ Checkpoint: ${autoSave ? `git-commit-${new Date().toISOString()}` : 'None'}`,
             checkpoints,
             checkpointItems,
             checkpointFiles,
+            checkpointPayloads,
           }).length,
         },
       };
@@ -2150,6 +2180,9 @@ Files: ${stats.files}`) + sizeWarning,
       const checkpointFileEntries = Array.isArray(importData.checkpointFiles)
         ? importData.checkpointFiles
         : [];
+      const checkpointPayloadEntries = Array.isArray(importData.checkpointPayloads)
+        ? importData.checkpointPayloads
+        : [];
       // Presence of the checkpointItems key marks a 0.5.0+ export that carries
       // the join rows needed to restore checkpoints faithfully. Older exports
       // lack it, so their checkpoints are reported as not imported.
@@ -2166,7 +2199,8 @@ Files: ${stats.files}`) + sizeWarning,
         fileCacheEntries.length > MAX_IMPORT_ITEMS ||
         checkpointEntries.length > MAX_IMPORT_ITEMS ||
         checkpointItemEntries.length > MAX_IMPORT_ITEMS ||
-        checkpointFileEntries.length > MAX_IMPORT_ITEMS
+        checkpointFileEntries.length > MAX_IMPORT_ITEMS ||
+        checkpointPayloadEntries.length > MAX_IMPORT_ITEMS * 2 // item + file payloads
       ) {
         return {
           content: [
@@ -2408,6 +2442,7 @@ Files: ${stats.files}`) + sizeWarning,
                 checkpointEntries,
                 checkpointItemEntries,
                 checkpointFileEntries,
+                checkpointPayloadEntries,
                 itemIdMap,
                 fileIdMap
               )

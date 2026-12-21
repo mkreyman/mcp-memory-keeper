@@ -1194,8 +1194,9 @@ export class ContextRepository extends BaseRepository {
     const checkpointItems = this.db
       .prepare(
         `
-        SELECT json_extract(cpi.snapshot, '$.key') AS key
+        SELECT json_extract(p.snapshot, '$.key') AS key
         FROM checkpoint_item_snapshots cpi
+        JOIN checkpoint_payloads p ON p.id = cpi.payload_id
         JOIN checkpoints cp ON cp.id = cpi.checkpoint_id
         WHERE cpi.checkpoint_id = ?
         AND cp.session_id = ?

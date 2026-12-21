@@ -52,6 +52,8 @@ export class DatabaseManager {
     // Apply watcher migrations if needed
     this.applyWatcherMigrations();
 
+    this.ensureDeleteTrackingTrigger();
+
     // Set up maintenance triggers
     this.setupMaintenanceTriggers();
   }
@@ -534,6 +536,44 @@ export class DatabaseManager {
     return deletedCount;
   }
 
+  /**
+   * Record item deletions in context_changes, except those caused by deleting the
+   * whole session: a change row for a session that no longer exists violates its
+   * foreign key and makes the session impossible to delete. Databases created
+   * before this condition existed get the trigger replaced.
+   */
+  private ensureDeleteTrackingTrigger(): void {
+    const existing = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+      .pluck()
+      .get('track_context_delete') as string | undefined;
+    const tracked = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'context_changes'")
+      .get();
+    if (!tracked || existing?.includes('WHEN EXISTS')) {
+      return;
+    }
+    this.db.transaction(() => {
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS track_context_delete;
+        CREATE TRIGGER track_context_delete
+        AFTER DELETE ON context_items
+        WHEN EXISTS (SELECT 1 FROM sessions WHERE id = OLD.session_id)
+        BEGIN
+          INSERT INTO context_changes (
+            session_id, item_id, key, operation,
+            old_value, old_metadata, category, priority, channel,
+            size_delta, created_by
+          ) VALUES (
+            OLD.session_id, OLD.id, OLD.key, 'DELETE',
+            OLD.value, OLD.metadata, OLD.category, OLD.priority, OLD.channel,
+            -OLD.size, 'context_delete'
+          );
+        END;
+      `);
+    })();
+  }
+
   private applyWatcherMigrations(): void {
     try {
       // Check if watcher tables are missing using the needsMigration logic
@@ -637,21 +677,6 @@ export class DatabaseManager {
                 OLD.value, NEW.value, OLD.metadata, NEW.metadata,
                 NEW.category, NEW.priority, NEW.channel,
                 NEW.size - OLD.size, 'context_save'
-              );
-            END;
-
-            -- Trigger for DELETE operations on context_items
-            CREATE TRIGGER IF NOT EXISTS track_context_delete
-            AFTER DELETE ON context_items
-            BEGIN
-              INSERT INTO context_changes (
-                session_id, item_id, key, operation,
-                old_value, old_metadata, category, priority, channel,
-                size_delta, created_by
-              ) VALUES (
-                OLD.session_id, OLD.id, OLD.key, 'DELETE',
-                OLD.value, OLD.metadata, OLD.category, OLD.priority, OLD.channel,
-                -OLD.size, 'context_delete'
               );
             END;
           `);

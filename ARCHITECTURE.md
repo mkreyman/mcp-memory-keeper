@@ -252,6 +252,11 @@ file_cache (id, session_id, file_path, content, hash, size, last_read, updated_a
 checkpoints (id, session_id, name, description, metadata, git_status, git_branch, created_at)
 checkpoint_items (id, checkpoint_id, context_item_id)
 checkpoint_files (id, checkpoint_id, file_cache_id)
+-- Contents captured by triggers when a link row is inserted. Restore, export and
+-- statistics read these, never the live rows.
+checkpoint_item_snapshots (id, checkpoint_id, context_item_id, payload_id)
+checkpoint_file_snapshots (id, checkpoint_id, file_cache_id, payload_id)
+checkpoint_payloads (id, source_id, snapshot) -- JSON, shared by checkpoints while unchanged
 
 -- Knowledge Graph
 entities (id, session_id, type, name, attributes, created_at)

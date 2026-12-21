@@ -9,7 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Checkpoints retain the item and cached file contents captured at creation, even when live records are replaced, edited, or deleted. Restoring preserves item metadata, privacy and channel, and file size. Export format 0.6.0 includes independent snapshot payloads; 0.5.0 imports remain supported. Existing checkpoints are backfilled from surviving linked records on upgrade; information already lost or overwritten before upgrade cannot be recovered. Checkpoints now retain separate copies of their contents until the checkpoint or its owning session is deleted.
+- Checkpoints retain the item and cached file contents captured at creation, even when live records are replaced, edited, or deleted. Restoring preserves item metadata, privacy and channel, and file size. Export format 0.6.0 includes the captured contents (`checkpointPayloads`); 0.5.0 imports remain supported. Existing checkpoints are backfilled from surviving linked records on upgrade; information already lost or overwritten before upgrade cannot be recovered. Captured contents are kept until the last checkpoint that uses them is deleted; a record that did not change between checkpoints is stored and exported once. Thanks to @electraport for finding and fixing this (#43).
+- Automatic checkpoints (`context_prepare_compaction`, `context_git_commit`) are created atomically, like `context_checkpoint`.
+- Importing a file that lists the same key or file path twice in one checkpoint no longer produces a checkpoint that cannot be restored.
+- Deleting a session that contains items no longer fails with a foreign key error.
 
 ## [0.14.1] - 2026-09-02
 
