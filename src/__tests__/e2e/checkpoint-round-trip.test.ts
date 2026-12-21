@@ -397,6 +397,14 @@ describe('E2E: checkpoint export/import round trip (issue #37)', () => {
         expect.objectContaining({ key: 'k', updated_at: '2020-01-01 00:00:00' }),
       ]);
       expect(restored.fileCache).toEqual([expect.objectContaining({ content })]);
+
+      // Importing the same file again adds checkpoints, not copies of the content.
+      for (let i = 0; i < 2; i++) {
+        await importer.call('context_import', { filePath: 'many.json', merge: true });
+      }
+      const merged = JSON.parse(await importer.call('context_export', { format: 'inline' }));
+      expect(merged.checkpointFiles).toHaveLength(6);
+      expect(merged.checkpointPayloads).toHaveLength(2);
     } finally {
       await source.close();
       await importer.close();

@@ -277,6 +277,14 @@ function restoreImportedCheckpoints(
     }
   }
   // Each payload is stored once, however many links use it.
+  const findPayloadStmt = db
+    .prepare(
+      `SELECT MIN(id) FROM checkpoint_payloads
+       WHERE length(content) = length(@content)
+         AND substr(content, 1, 64) = substr(@content, 1, 64)
+         AND content = @content`
+    )
+    .pluck();
   const payloadStmt = db.prepare('INSERT INTO checkpoint_payloads (content) VALUES (?)');
   const payloadRowIds = new Map<unknown, number | bigint>();
 
@@ -359,7 +367,9 @@ function restoreImportedCheckpoints(
         const { [bulkField]: content, ...metadata } = snapshot;
         let payloadRowId = payloadRowIds.get(link.payload_id) ?? null;
         if (payloadRowId === null && content !== null) {
-          payloadRowId = payloadStmt.run(content).lastInsertRowid;
+          payloadRowId =
+            (findPayloadStmt.get({ content }) as number | null) ??
+            payloadStmt.run(content).lastInsertRowid;
           payloadRowIds.set(link.payload_id, payloadRowId);
         }
         snapshotStmt.run(linkId, newCpId, liveId ?? oldId, JSON.stringify(metadata), payloadRowId);
