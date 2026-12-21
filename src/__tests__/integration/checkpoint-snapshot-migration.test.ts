@@ -45,14 +45,14 @@ describe('checkpoint snapshot migration', () => {
       expect(
         db
           .prepare(
-            "SELECT json_extract(p.snapshot, '$.value') AS value FROM checkpoint_item_snapshots s JOIN checkpoint_payloads p ON p.id = s.payload_id"
+            'SELECT p.content AS value FROM checkpoint_item_snapshots s JOIN checkpoint_payloads p ON p.id = s.payload_id'
           )
           .all()
       ).toEqual([{ value: 'before' }]);
       expect(
         db
           .prepare(
-            "SELECT json_extract(p.snapshot, '$.content') AS content FROM checkpoint_file_snapshots s JOIN checkpoint_payloads p ON p.id = s.payload_id"
+            'SELECT p.content FROM checkpoint_file_snapshots s JOIN checkpoint_payloads p ON p.id = s.payload_id'
           )
           .all()
       ).toEqual([{ content: 'old' }]);
@@ -66,23 +66,22 @@ describe('checkpoint snapshot migration', () => {
     }
   });
 
-  it('stores an unchanged record once and frees it with its last checkpoint', () => {
+  it('stores equal content once and frees it with its last checkpoint', () => {
     const manager = new DatabaseManager({ filename: ':memory:' });
     try {
       const db = manager.getDatabase();
       const values = () =>
-        db
-          .prepare("SELECT json_extract(snapshot, '$.value') FROM checkpoint_payloads ORDER BY id")
-          .pluck()
-          .all();
+        db.prepare('SELECT content FROM checkpoint_payloads ORDER BY id').pluck().all();
       db.exec(`
         INSERT INTO sessions (id, name) VALUES ('s', 'shared');
         INSERT INTO context_items (id, session_id, key, value) VALUES ('i', 's', 'key', 'one');
         INSERT INTO checkpoints (id, session_id, name) VALUES ('c1', 's', '1'), ('c2', 's', '2'), ('c3', 's', '3');
         INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('l1', 'c1', 'i');
-        INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('l2', 'c2', 'i');
-        UPDATE context_items SET value = 'two' WHERE id = 'i';
-        INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('l3', 'c3', 'i');
+        -- Saving again replaces the row: new id, same value.
+        INSERT OR REPLACE INTO context_items (id, session_id, key, value) VALUES ('i-again', 's', 'key', 'one');
+        INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('l2', 'c2', 'i-again');
+        UPDATE context_items SET value = 'two' WHERE id = 'i-again';
+        INSERT INTO checkpoint_items (id, checkpoint_id, context_item_id) VALUES ('l3', 'c3', 'i-again');
       `);
       expect(values()).toEqual(['one', 'two']);
       db.exec("DELETE FROM checkpoints WHERE id = 'c1'");

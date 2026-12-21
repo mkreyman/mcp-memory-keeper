@@ -372,15 +372,17 @@ describe('E2E: checkpoint export/import round trip (issue #37)', () => {
       await source.call('context_save', { key: 'k', value: 'v' });
       await source.call('context_cache_file', { filePath: '/tmp/big.ts', content });
       for (const name of ['m1', 'm2', 'm3']) {
+        // Caching the same content again replaces the row.
+        await source.call('context_cache_file', { filePath: '/tmp/big.ts', content });
         await source.call('context_checkpoint', { name, includeGitStatus: false });
       }
       const exported = JSON.parse(await source.call('context_export', { format: 'inline' }));
       expect(exported.checkpointFiles).toHaveLength(3);
       expect(exported.checkpointPayloads).toHaveLength(2);
 
-      for (const payload of exported.checkpointPayloads) {
-        const snapshot = JSON.parse(payload.snapshot);
-        payload.snapshot = JSON.stringify({ ...snapshot, updated_at: '2020-01-01 00:00:00' });
+      for (const link of exported.checkpointItems) {
+        const snapshot = JSON.parse(link.snapshot);
+        link.snapshot = JSON.stringify({ ...snapshot, updated_at: '2020-01-01 00:00:00' });
       }
       fs.mkdirSync(importer.exportsDir, { recursive: true });
       fs.writeFileSync(path.join(importer.exportsDir, 'many.json'), JSON.stringify(exported));
@@ -411,7 +413,10 @@ describe('E2E: checkpoint export/import round trip (issue #37)', () => {
       const file = path.join(server.exportsDir, `${name}.json`);
       const item = (value: string) => ({ key: 'dup', value, is_private: 0 });
       const cached = (content: string) => ({ file_path: '/dup', content });
-      const ref = (id: number) => (withPayloads ? { payload_id: id } : {});
+      const ref = (snapshot: object, id: number) =>
+        withPayloads ? { snapshot: JSON.stringify(snapshot), payload_id: id } : {};
+      const itemRef = (id: number) => ref({ key: 'dup', is_private: 0 }, id);
+      const fileRef = (id: number) => ref({ file_path: '/dup' }, id);
       fs.mkdirSync(server.exportsDir, { recursive: true });
       fs.writeFileSync(
         file,
@@ -428,30 +433,83 @@ describe('E2E: checkpoint export/import round trip (issue #37)', () => {
           ],
           checkpoints: [{ id: 'c', name }],
           checkpointItems: [
-            { checkpoint_id: 'c', context_item_id: 'i1', ...ref(1) },
-            { checkpoint_id: 'c', context_item_id: 'i2', ...ref(2) },
+            { checkpoint_id: 'c', context_item_id: 'i1', ...itemRef(1) },
+            { checkpoint_id: 'c', context_item_id: 'i2', ...itemRef(2) },
           ],
           checkpointFiles: [
-            { checkpoint_id: 'c', file_cache_id: 'f1', ...ref(3) },
-            { checkpoint_id: 'c', file_cache_id: 'f2', ...ref(4) },
+            { checkpoint_id: 'c', file_cache_id: 'f1', ...fileRef(3) },
+            { checkpoint_id: 'c', file_cache_id: 'f2', ...fileRef(4) },
           ],
           ...(withPayloads && {
-            checkpointPayloads: [item('a'), item('b'), cached('a'), cached('b')].map(
-              (snapshot, index) => ({ id: index + 1, snapshot: JSON.stringify(snapshot) })
-            ),
+            checkpointPayloads: ['a', 'b', 'a', 'b'].map((content, index) => ({
+              id: index + 1,
+              content,
+            })),
           }),
         })
       );
       try {
         expect(await server.call('context_import', { filePath: `${name}.json` })).toMatch(
-          /links restored:\s*2 \(dropped 2/
+          /links restored:\s*2 \(dropped 2 duplicate\)/
         );
         const restored = await server.call('context_restore_checkpoint', { name });
         expect(restored).toMatch(/Context items:\s*1\b/);
         expect(restored).toMatch(/Files:\s*1\b/);
+        // Timestamps absent from the file fall back to now, not NULL.
+        const data = JSON.parse(await server.call('context_export', { format: 'inline' }));
+        expect(data.contextItems).toEqual([
+          expect.objectContaining({
+            created_at: expect.any(String),
+            updated_at: expect.any(String),
+          }),
+        ]);
       } finally {
         fs.rmSync(file, { force: true });
       }
     }
   );
+
+  it('keeps captured contents apart from newer live rows on import, and drops broken payloads', async () => {
+    const file = path.join(server.exportsDir, 'captured.json');
+    const snapshot = JSON.stringify({ key: 'k', is_private: 0 });
+    fs.mkdirSync(server.exportsDir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: '0.6.0',
+        session: { name: 'captured' },
+        contextItems: [{ id: 'i', key: 'k', value: 'newer live value' }],
+        fileCache: [],
+        checkpoints: [{ id: 'c', name: 'captured-cp' }],
+        checkpointItems: [
+          { checkpoint_id: 'c', context_item_id: 'i', snapshot, payload_id: 1 },
+          { checkpoint_id: 'c', context_item_id: 'x', snapshot, payload_id: 99 },
+        ],
+        checkpointFiles: [
+          {
+            checkpoint_id: 'c',
+            file_cache_id: 'f',
+            snapshot: JSON.stringify({ file_path: '/empty' }),
+            payload_id: null,
+          },
+        ],
+        checkpointPayloads: [{ id: 1, content: 'captured value' }],
+      })
+    );
+    try {
+      expect(await server.call('context_import', { filePath: 'captured.json' })).toMatch(
+        /links restored:\s*2 \(dropped 1 dangling\)/
+      );
+      expect(await server.call('context_restore_checkpoint', { name: 'captured-cp' })).toMatch(
+        /Files:\s*1\b/
+      );
+      const data = JSON.parse(await server.call('context_export', { format: 'inline' }));
+      expect(data.contextItems).toEqual([expect.objectContaining({ value: 'captured value' })]);
+      expect(data.fileCache).toEqual([
+        expect.objectContaining({ file_path: '/empty', content: null }),
+      ]);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  });
 });
