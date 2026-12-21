@@ -194,6 +194,65 @@ describe('E2E: checkpoint export/import round trip (issue #37)', () => {
     }
   }, 20000);
 
+  it('preserves checkpoint contents after ordinary saves, updates and deletion', async () => {
+    await server.call('context_session_start', { name: 'immutable-source' });
+    await server.call('context_save', {
+      key: 'decision',
+      value: 'original decision',
+      category: 'decision',
+      channel: 'design',
+      private: true,
+    });
+    await server.call('context_save', { key: 'removed', value: 'original removed item' });
+    await server.call('context_cache_file', {
+      filePath: '/tmp/immutable.ts',
+      content: 'original file contents',
+    });
+    await server.call('context_checkpoint', {
+      name: 'immutable-cp',
+      includeFiles: true,
+      includeGitStatus: false,
+    });
+    await server.call('context_save', { key: 'decision', value: 'replacement decision' });
+    await server.call('context_batch_delete', { keys: ['removed'] });
+    await server.call('context_cache_file', {
+      filePath: '/tmp/immutable.ts',
+      content: 'replacement file contents',
+    });
+
+    const exported = JSON.parse(await server.call('context_export', { format: 'inline' }));
+    const localRestore = await server.call('context_restore_checkpoint', { name: 'immutable-cp' });
+    expect(localRestore).toMatch(/Context items:\s*2\b/);
+    expect(localRestore).toMatch(/Files:\s*1\b/);
+    const importer = await startServer();
+    try {
+      fs.writeFileSync(path.join(importer.exportsDir, 'immutable.json'), JSON.stringify(exported));
+      expect(await importer.call('context_import', { filePath: 'immutable.json' })).toMatch(
+        /Import successful/i
+      );
+      const restored = await importer.call('context_restore_checkpoint', { name: 'immutable-cp' });
+      expect(restored).toMatch(/Context items:\s*2\b/);
+      expect(restored).toMatch(/Files:\s*1\b/);
+      const data = JSON.parse(await importer.call('context_export', { format: 'inline' }));
+      expect(data.contextItems).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            key: 'decision',
+            value: 'original decision',
+            channel: 'design',
+            is_private: 1,
+          }),
+          expect.objectContaining({ key: 'removed', value: 'original removed item' }),
+        ])
+      );
+      expect(data.fileCache).toEqual([
+        expect.objectContaining({ content: 'original file contents' }),
+      ]);
+    } finally {
+      await importer.close();
+    }
+  }, 20000);
+
   it('reports legacy exports (no checkpointItems) as not imported, without error', async () => {
     const legacy = path.join(server.exportsDir, 'legacy-export.json');
     fs.mkdirSync(server.exportsDir, { recursive: true });
@@ -298,6 +357,7 @@ describe('E2E: checkpoint export/import round trip (issue #37)', () => {
         restoreFiles: false,
       });
       expect(restore).toMatch(/Context items:\s*1\b/);
+      expect(await server.call('context_get', { key: 'shared_key' })).toContain('original');
     } finally {
       fs.rmSync(mergeFile, { force: true });
     }

@@ -1194,10 +1194,11 @@ export class ContextRepository extends BaseRepository {
     const checkpointItems = this.db
       .prepare(
         `
-        SELECT ci.key FROM context_items ci
-        JOIN checkpoint_items cpi ON ci.id = cpi.context_item_id
+        SELECT json_extract(cpi.snapshot, '$.key') AS key
+        FROM checkpoint_item_snapshots cpi
+        JOIN checkpoints cp ON cp.id = cpi.checkpoint_id
         WHERE cpi.checkpoint_id = ?
-        AND ci.session_id = ?
+        AND cp.session_id = ?
       `
       )
       .all(checkpointId, sessionId) as any[];
