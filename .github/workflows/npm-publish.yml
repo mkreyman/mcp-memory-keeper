@@ -42,4 +42,5 @@ jobs:
       # No token: npm authenticates through OIDC (id-token: write above) as the
       # trusted publisher configured on npmjs.com for this repository and this
       # workflow file name. Renaming this file breaks publishing.
-      - run: npm publish --access public
+      # --ignore-scripts: prepublishOnly would repeat the build and tests above.
+      - run: npm publish --access public --ignore-scripts
