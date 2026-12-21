@@ -85,7 +85,7 @@ export class CheckpointRepository extends BaseRepository {
   getContextItemIds(checkpointId: string): string[] {
     const stmt = this.db.prepare(`
       SELECT context_item_id 
-      FROM checkpoint_items 
+      FROM checkpoint_item_snapshots
       WHERE checkpoint_id = ?
     `);
     return stmt.all(checkpointId).map((row: any) => row.context_item_id);
@@ -114,7 +114,7 @@ export class CheckpointRepository extends BaseRepository {
   getFileCacheIds(checkpointId: string): string[] {
     const stmt = this.db.prepare(`
       SELECT file_cache_id 
-      FROM checkpoint_files 
+      FROM checkpoint_file_snapshots
       WHERE checkpoint_id = ?
     `);
     return stmt.all(checkpointId).map((row: any) => row.file_cache_id);
@@ -155,7 +155,7 @@ export class CheckpointRepository extends BaseRepository {
       .prepare(
         `
       SELECT COUNT(*) as count
-      FROM checkpoint_items ci
+      FROM checkpoint_item_snapshots ci
       JOIN checkpoints c ON ci.checkpoint_id = c.id
       WHERE c.session_id = ?
     `
@@ -166,7 +166,7 @@ export class CheckpointRepository extends BaseRepository {
       .prepare(
         `
       SELECT COUNT(*) as count
-      FROM checkpoint_files cf
+      FROM checkpoint_file_snapshots cf
       JOIN checkpoints c ON cf.checkpoint_id = c.id
       WHERE c.session_id = ?
     `

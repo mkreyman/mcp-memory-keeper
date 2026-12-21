@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { initializeCheckpointSnapshots } from './checkpoint-snapshots';
 import { MigrationHealthCheck } from './migrationHealthCheck';
 
 export interface DatabaseConfig {
@@ -46,6 +47,7 @@ export class DatabaseManager {
 
     // Create tables (will use CREATE TABLE IF NOT EXISTS, so safe to run after migrations)
     this.createTables();
+    initializeCheckpointSnapshots(this.db);
 
     // Apply watcher migrations if needed
     this.applyWatcherMigrations();

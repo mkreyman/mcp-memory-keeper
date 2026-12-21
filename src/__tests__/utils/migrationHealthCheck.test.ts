@@ -174,6 +174,8 @@ describe('MigrationHealthCheck', () => {
 
       // Drop a column to simulate missing column
       db.exec(`
+        -- Simulate an old schema, without the trigger that references context_items.
+        DROP TRIGGER IF EXISTS capture_checkpoint_item_snapshots;
         CREATE TABLE temp_context_items AS SELECT id, session_id, key, value, category, priority, created_at FROM context_items;
         DROP TABLE context_items;
         ALTER TABLE temp_context_items RENAME TO context_items;

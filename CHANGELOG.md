@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Checkpoints retain the item and cached file contents captured at creation, even when live records are replaced, edited, or deleted. Restoring preserves item metadata, privacy and channel, and file size. Export format 0.6.0 includes independent snapshot payloads; 0.5.0 imports remain supported. Existing checkpoints are backfilled from surviving linked records on upgrade; information already lost or overwritten before upgrade cannot be recovered. Checkpoints now retain separate copies of their contents until the checkpoint or its owning session is deleted.
+
 ## [0.14.1] - 2026-09-02
 
 ### Fixed
